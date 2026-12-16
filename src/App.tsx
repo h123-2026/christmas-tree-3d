@@ -25,13 +25,111 @@ const bodyPhotoPaths = [
 ];
 
 // MediaPipe 的 wasm 和手势模型都很大，GitHub Pages / jsdelivr / Google Storage
-// 国内访问很慢，改走带 CORS 的国内镜像；模型加载失败会自动换下一个地址。
+// 国内访问很慢，改走带 CORS 的国内镜像；模型用分片并行下载，失败自动换镜像。
 const VISION_WASM_BASE =
   'https://registry.npmmirror.com/@mediapipe/tasks-vision/0.10.22-rc.20250304/files/wasm';
 const GESTURE_MODEL_URLS = [
   'https://hf-mirror.com/litert-community/MediaPipe-GestureRecognizer/resolve/main/gesture_recognizer.task',
   'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
 ];
+const GESTURE_MODEL_FALLBACK_SIZE = 8373440;
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 先用一小段 Range 测哪个镜像快（hf-mirror 偶尔会卡住，Google Storage 国内可能被墙）
+async function probeModelMirror(url: string): Promise<{ url: string; ms: number; total: number } | null> {
+  const started = performance.now();
+  try {
+    const res = await fetchWithTimeout(url, { headers: { Range: 'bytes=0-262143' } }, 6000);
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength < 262144) return null;
+    const contentRange = res.headers.get('content-range');
+    const parsed = contentRange ? Number(contentRange.split('/').pop()) : 0;
+    return { url, ms: performance.now() - started, total: Number.isFinite(parsed) ? parsed : 0 };
+  } catch {
+    return null;
+  }
+}
+
+async function getModelSize(url: string, known: number): Promise<number> {
+  if (known > 100000) return known;
+  try {
+    const res = await fetchWithTimeout(url, { method: 'HEAD' }, 8000);
+    const len = Number(res.headers.get('content-length'));
+    if (res.ok && len > 100000) return len;
+  } catch { /* try Range below */ }
+  try {
+    const res = await fetchWithTimeout(url, { headers: { Range: 'bytes=0-0' } }, 8000);
+    const contentRange = res.headers.get('content-range');
+    const match = contentRange && contentRange.match(/\/(\d+)$/);
+    if (match) return Number(match[1]);
+  } catch { /* fall back to known size */ }
+  return GESTURE_MODEL_FALLBACK_SIZE;
+}
+
+// 把 8MB 的 .task 模型拆成 512KB 分片并行下载，比单连接快很多，也更容易避开卡死的连接
+async function downloadModel(
+  url: string,
+  size: number,
+  onProgress: (progress: number) => void
+): Promise<Uint8Array> {
+  const chunkSize = 512 * 1024;
+  const concurrency = 4;
+  const chunkCount = Math.ceil(size / chunkSize);
+  const chunks: Uint8Array[] = new Array(chunkCount);
+  let nextChunk = 0;
+  let loaded = 0;
+  let failed = false;
+  let lastError: unknown = null;
+
+  const worker = async () => {
+    while (!failed) {
+      const index = nextChunk++;
+      if (index >= chunkCount) return;
+      const start = index * chunkSize;
+      const end = Math.min(size - 1, start + chunkSize - 1);
+      let data: Uint8Array | null = null;
+      for (let attempt = 0; attempt < 2 && !failed; attempt++) {
+        try {
+          const res = await fetchWithTimeout(url, { headers: { Range: `bytes=${start}-${end}` } }, 15000);
+          if (!res.ok) throw new Error(`model HTTP ${res.status}`);
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.byteLength !== end - start + 1) throw new Error('model chunk length mismatch');
+          data = buf;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (!data) {
+        failed = true;
+        return;
+      }
+      chunks[index] = data;
+      loaded += data.byteLength;
+      onProgress(Math.min(1, loaded / size));
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, chunkCount) }, () => worker()));
+  if (failed) throw lastError instanceof Error ? lastError : new Error('model download failed');
+
+  const result = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
 
 // --- 视觉配置 ---
 const CONFIG = {
@@ -449,31 +547,53 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
       onStatus("DOWNLOADING AI...");
       try {
         const vision = await FilesetResolver.forVisionTasks(VISION_WASM_BASE);
+
+        const probed = (await Promise.all(GESTURE_MODEL_URLS.map(probeModelMirror))).filter(
+          (item): item is { url: string; ms: number; total: number } => item !== null
+        );
+        const ordered = [...probed].sort((a, b) => a.ms - b.ms);
+        for (const url of GESTURE_MODEL_URLS) {
+          if (!ordered.some((item) => item.url === url)) {
+            ordered.push({ url, ms: Number.POSITIVE_INFINITY, total: 0 });
+          }
+        }
+
+        let modelBuffer: Uint8Array | null = null;
         let lastModelError: unknown = null;
-        for (const modelUrl of GESTURE_MODEL_URLS) {
+        for (const source of ordered) {
           try {
-            gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
-              baseOptions: {
-                modelAssetPath: modelUrl,
-                delegate: "GPU"
-              },
-              runningMode: "VIDEO",
-              numHands: 1
+            const modelSize = await getModelSize(source.url, source.total);
+            let lastPercent = -1;
+            modelBuffer = await downloadModel(source.url, modelSize, (progress) => {
+              const percent = Math.floor(progress * 100);
+              if (percent === 100 ? lastPercent < 100 : percent >= lastPercent + 10) {
+                lastPercent = percent;
+                onStatus(`DOWNLOADING AI... ${percent}%`);
+              }
             });
             break;
           } catch (modelErr) {
             lastModelError = modelErr;
           }
         }
-        if (!gestureRecognizer) {
+        if (!modelBuffer) {
           throw lastModelError instanceof Error ? lastModelError : new Error("MODEL FAILED");
         }
+        onStatus("STARTING AI...");
+        gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetBuffer: modelBuffer,
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 1
+        });
         onStatus("REQUESTING CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({ video: true });
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
-            videoRef.current.play();
+            videoRef.current.play().catch(() => {});
             onStatus("AI READY: SHOW HAND");
             predictWebcam();
           }
