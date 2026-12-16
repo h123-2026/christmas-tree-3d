@@ -2,7 +2,6 @@ import { useState, useMemo, useRef, useEffect, Suspense } from 'react';
 import { Canvas, useFrame, extend } from '@react-three/fiber';
 import {
   OrbitControls,
-  Environment,
   PerspectiveCamera,
   shaderMaterial,
   Float,
@@ -18,10 +17,20 @@ import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tas
 
 // --- 动态生成照片列表 (top.jpg + 1.jpg 到 31.jpg) ---
 const TOTAL_NUMBERED_PHOTOS = 31;
-// 修改：将 top.jpg 加入到数组开头
+// 部署到子路径时也要能加载到照片（BASE_URL 在 GitHub Pages 下是 './'）
+const PHOTO_BASE = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/photos/`;
 const bodyPhotoPaths = [
-  '/photos/top.jpg',
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `/photos/${i + 1}.jpg`)
+  `${PHOTO_BASE}top.jpg`,
+  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `${PHOTO_BASE}${i + 1}.jpg`)
+];
+
+// MediaPipe 的 wasm 和手势模型都很大，GitHub Pages / jsdelivr / Google Storage
+// 国内访问很慢，改走带 CORS 的国内镜像；模型加载失败会自动换下一个地址。
+const VISION_WASM_BASE =
+  'https://registry.npmmirror.com/@mediapipe/tasks-vision/0.10.22-rc.20250304/files/wasm';
+const GESTURE_MODEL_URLS = [
+  'https://hf-mirror.com/litert-community/MediaPipe-GestureRecognizer/resolve/main/gesture_recognizer.task',
+  'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
 ];
 
 // --- 视觉配置 ---
@@ -396,7 +405,6 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 
       <color attach="background" args={['#000300']} />
       <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
-      <Environment preset="night" background={false} />
 
       <ambientLight intensity={0.4} color="#003311" />
       <pointLight position={[30, 30, 30]} intensity={100} color={CONFIG.colors.warmLight} />
@@ -427,6 +435,11 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // 切换 DEBUG 时不要重新下载模型/重开摄像头，所以用 ref 读取最新的 debugMode
+  const debugModeRef = useRef(debugMode);
+  useEffect(() => {
+    debugModeRef.current = debugMode;
+  }, [debugMode]);
 
   useEffect(() => {
     let gestureRecognizer: GestureRecognizer;
@@ -435,15 +448,26 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
     const setup = async () => {
       onStatus("DOWNLOADING AI...");
       try {
-        const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
-        gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
-            delegate: "GPU"
-          },
-          runningMode: "VIDEO",
-          numHands: 1
-        });
+        const vision = await FilesetResolver.forVisionTasks(VISION_WASM_BASE);
+        let lastModelError: unknown = null;
+        for (const modelUrl of GESTURE_MODEL_URLS) {
+          try {
+            gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
+              baseOptions: {
+                modelAssetPath: modelUrl,
+                delegate: "GPU"
+              },
+              runningMode: "VIDEO",
+              numHands: 1
+            });
+            break;
+          } catch (modelErr) {
+            lastModelError = modelErr;
+          }
+        }
+        if (!gestureRecognizer) {
+          throw lastModelError instanceof Error ? lastModelError : new Error("MODEL FAILED");
+        }
         onStatus("REQUESTING CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           const stream = await navigator.mediaDevices.getUserMedia({ video: true });
@@ -466,7 +490,7 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
         if (videoRef.current.videoWidth > 0) {
             const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
             const ctx = canvasRef.current.getContext("2d");
-            if (ctx && debugMode) {
+            if (ctx && debugModeRef.current) {
                 ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
                 canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
                 if (results.landmarks) for (const landmarks of results.landmarks) {
@@ -474,26 +498,26 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
                         drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
                         drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
                 }
-            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+            } else if (ctx && !debugModeRef.current) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
             if (results.gestures.length > 0) {
               const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
               if (score > 0.4) {
                  if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
+                 if (debugModeRef.current) onStatus(`DETECTED: ${name}`);
               }
               if (results.landmarks.length > 0) {
                 const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
                 onMove(Math.abs(speed) > 0.01 ? speed : 0);
               }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
+            } else { onMove(0); if (debugModeRef.current) onStatus("AI READY: NO HAND"); }
         }
         requestRef = requestAnimationFrame(predictWebcam);
       }
     };
     setup();
     return () => cancelAnimationFrame(requestRef);
-  }, [onGesture, onMove, onStatus, debugMode]);
+  }, [onGesture, onMove, onStatus]);
 
   return (
     <>

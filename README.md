@@ -1,5 +1,11 @@
 # 🎄 Grand Luxury Interactive 3D Christmas Tree
 
+> 🌐 **在线体验：<https://h123-2026.github.io/christmas-tree-3d/>**
+>
+> 本仓库是 [moleculemmeng020425/christmas-tree](https://github.com/moleculemmeng020425/christmas-tree) 的部署副本（MIT License）。
+> 为国内访问做了适配：MediaPipe wasm/模型走 npmmirror / hf-mirror，移除了依赖国外 CDN 的 HDR 环境贴图，照片占位图做了压缩。
+> 玩法：对着摄像头 **握拳 = 聚合成树，张开手 = 散开**；也可以直接点右下角的 `Assemble Tree / Disperse`。
+
 > 一个基于 **React**, **Three.js (R3F)** 和 **AI 手势识别** 的高保真 3D 圣诞树 Web 应用。
 
 这个项目不仅仅是一棵树，它是一个承载记忆的交互式画廊。成百上千个粒子、璀璨的彩灯和悬浮的拍立得照片共同组成了一棵奢华的圣诞树。用户可以通过手势控制树的形态（聚合/散开）和视角旋转，体验电影级的视觉盛宴。
